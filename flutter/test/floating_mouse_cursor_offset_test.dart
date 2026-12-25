@@ -12,7 +12,7 @@ import 'package:provider/provider.dart';
 
 class _FfiModel extends Fake implements FfiModel {
   @override
-  bool get touchMode => false;
+  bool touchMode = false;
 
   @override
   late VirtualMouseMode virtualMouseMode = VirtualMouseMode(this);
@@ -21,10 +21,25 @@ class _FfiModel extends Fake implements FfiModel {
   bool get isPeerAndroid => false;
 
   @override
+  bool get isPeerMobile => false;
+
+  @override
+  Rect? get rect => null;
+
+  @override
   Rect? displaysRect() => null;
 }
 
 class _Canvas extends Fake implements CanvasModel {
+  @override
+  double get x => 0;
+
+  @override
+  double get y => 0;
+
+  @override
+  Size getSize() => const Size(900, 400);
+
   @override
   double get scale => 1.0;
 
@@ -45,6 +60,18 @@ class _Input extends Fake implements InputModel {
   @override
   Future<void> sendMouse(String type, MouseButtons button) async =>
       clicks.add((type, button));
+
+  @override
+  bool shouldIgnoreTouchTap(Offset pos) => false;
+
+  @override
+  Future<void> moveMouse(double x, double y) async {}
+
+  @override
+  Future<void> tapDown(MouseButtons button) => sendMouse('down', button);
+
+  @override
+  Future<void> tapUp(MouseButtons button) => sendMouse('up', button);
 
   @override
   Map<String, dynamic>? handleMouse(
@@ -87,7 +114,7 @@ class _Cursor extends Fake implements CursorModel {
 
 class _Ffi extends Fake implements FFI {
   @override
-  final ffiModel = _FfiModel();
+  final _FfiModel ffiModel = _FfiModel();
 
   @override
   final canvasModel = _Canvas();
@@ -98,7 +125,45 @@ class _Ffi extends Fake implements FFI {
   final input = _Input();
 
   @override
-  final cursorModel = _Cursor();
+  late CursorModel cursorModel = _Cursor();
+}
+
+// The remote page in touch mode, beside a display cutout `inset` wide: the
+// virtual mouse above the canvas, both inside the safe area.
+Future<_Ffi> _pumpTouchPage(WidgetTester tester, {double inset = 0}) async {
+  tester.view.physicalSize = const Size(900, 400);
+  tester.view.devicePixelRatio = 1;
+  tester.view.padding = FakeViewPadding(left: inset);
+  addTearDown(tester.view.reset);
+  final ffi = _Ffi()..ffiModel.touchMode = true;
+  ffi.cursorModel = CursorModel(WeakReference(ffi));
+  ffi.ffiModel.virtualMouseMode.setShowVirtualMouse(true);
+  await tester.pumpWidget(MaterialApp(
+    home: ChangeNotifierProvider.value(
+      value: ffi.cursorModel,
+      child: SafeArea(
+        child: Stack(children: [
+          Positioned.fill(
+              child: RawTouchGestureDetectorRegion(
+                  ffi: ffi, child: const ColoredBox(color: Colors.black))),
+          FloatingMouse(ffi: ffi),
+        ]),
+      ),
+    ),
+  ));
+  await tester.pump();
+  return ffi;
+}
+
+Future<void> _expectTapIsSent(
+    WidgetTester tester, _Ffi ffi, Offset position) async {
+  await tester.tapAt(position);
+  await tester.pump(kDoubleTapTimeout);
+  await tester.pump();
+  expect(ffi.input.clicks,
+      [('down', MouseButtons.left), ('up', MouseButtons.left)]);
+  await tester.pumpWidget(const SizedBox());
+  await tester.pump();
 }
 
 void main() {
@@ -166,5 +231,22 @@ void main() {
     await gesture.up();
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
+  });
+
+  // https://github.com/rustdesk/rustdesk/issues/17834
+  testWidgets('the place a shrunk virtual mouse left takes taps again',
+      (tester) async {
+    final ffi = await _pumpTouchPage(tester);
+    final leftBehind = tester.getCenter(find.byIcon(Icons.drag_indicator));
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pump();
+    await _expectTapIsSent(tester, ffi, leftBehind);
+  });
+
+  testWidgets('the canvas next to the virtual mouse takes taps beside a cutout',
+      (tester) async {
+    final ffi = await _pumpTouchPage(tester, inset: 44);
+    await _expectTapIsSent(tester, ffi,
+        tester.getTopRight(find.byType(MouseBody)) + const Offset(10, 60));
   });
 }
