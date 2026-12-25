@@ -4,15 +4,15 @@ name: 仅控制端 macOS 编译
 # 1. 只编 macOS，不编其他平台；
 # 2. 不带 screencapturekit（录系统声音，只有被控端用）；
 # 3. 去掉 service（被控端后台服务程序），再做本地签名；
-# 4. 打包前检查每个程序文件都是 arm64；版本和仅控制模式要在 ARM 机器上运行才能确认，这里不查；
-# 5. 不装 Homebrew 的 llvm（官方在 1.5.5 之后也已去掉，提交 f73f58cc）；
-# 6. 在 Intel 机器上编 arm64：ARM 机器一直分不到，等 15 分钟就会被取消。
+# 4. 不装 Homebrew 的 llvm（官方在 1.5.5 之后也已去掉，提交 f73f58cc）；
+# 5. 两种架构都在 Intel 机器上编：ARM 机器一直分不到，等 15 分钟就会被取消；
+# 6. 最后合并成一个通用包。ARM 部分在 Intel 机器上跑不了，只查架构和版本，要在 ARM 电脑上打开确认。
 
 on:
   # 工作流不在默认分支时，手动触发按钮不会出现，所以推送本分支即触发。
   push:
     branches:
-      - controller-only-arm64
+      - controller-only
   workflow_dispatch:
 
 permissions:
@@ -43,10 +43,18 @@ jobs:
       matrix:
         job:
           - {
+              target: x86_64-apple-darwin,
+              os: macos-26-intel,
+              arch: x86_64,
+              lipo-arch: x86_64,
+              triplet: x64-osx,
+            }
+          - {
               target: aarch64-apple-darwin,
               os: macos-26-intel,
               arch: aarch64,
               lipo-arch: arm64,
+              triplet: arm64-osx,
             }
     steps:
       - name: 拉取源码
@@ -71,6 +79,8 @@ jobs:
           nasm --version
 
       - name: 安装 Flutter
+        # 下载断流时它会一直等，正常 4 分钟内完成。
+        timeout-minutes: 15
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: "stable"
@@ -137,7 +147,7 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources }}
         run: |
-          if ! "$VCPKG_ROOT/vcpkg" install --triplet arm64-osx --x-install-root="$VCPKG_ROOT/installed"; then
+          if ! "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.job.triplet }}" --x-install-root="$VCPKG_ROOT/installed"; then
             find "$VCPKG_ROOT/" -name "*.log" | while read -r log; do
               echo "====== $log"
               cat "$log"
@@ -146,7 +156,7 @@ jobs:
           fi
           # 尽早确认依赖库是目标架构，免得编到最后才失败。
           for lib in avcodec avformat avutil vpx aom yuv opus; do
-            lipo "$VCPKG_ROOT/installed/arm64-osx/lib/lib$lib.a" -verify_arch arm64 || { echo "缺少 arm64 依赖库: $lib"; exit 1; }
+            lipo "$VCPKG_ROOT/installed/${{ matrix.job.triplet }}/lib/lib$lib.a" -verify_arch "${{ matrix.job.lipo-arch }}" || { echo "缺少 ${{ matrix.job.lipo-arch }} 依赖库: $lib"; exit 1; }
           done
 
       - name: 保存 vcpkg 缓存
@@ -157,21 +167,23 @@ jobs:
       - name: 编译
         shell: bash
         run: |
-          if [ "${{ matrix.job.arch }}" = "aarch64" ]; then
+          if [ "${{ matrix.job.arch }}" = "x86_64" ]; then
+            ./build.py --flutter --hwcodec --unix-file-copy-paste
+          else
             MIN_MACOS_VERSION="12.3"
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
             sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
             sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
             echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+            # build.py 只编本机架构，这里照它的步骤改为指定 arm64；只编动态库，service 本来就要去掉。
+            features="$(./build.py --flutter --hwcodec --unix-file-copy-paste --print-features)"
+            MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION" cargo build --locked --features "$features" --release --lib --target "${{ matrix.job.target }}"
+            mkdir -p target/release
+            cp "target/${{ matrix.job.target }}/release/liblibrustdesk.dylib" target/release/
+            cd flutter
+            FLUTTER_XCODE_ARCHS="${{ matrix.job.lipo-arch }}" FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO flutter build macos --release
           fi
-          # build.py 只编本机架构，这里照它的步骤改为指定 arm64；只编动态库，service 本来就要去掉。
-          features="$(./build.py --flutter --hwcodec --unix-file-copy-paste --print-features)"
-          MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS_VERSION" cargo build --locked --features "$features" --release --lib --target "${{ matrix.job.target }}"
-          mkdir -p target/release
-          cp "target/${{ matrix.job.target }}/release/liblibrustdesk.dylib" target/release/
-          cd flutter
-          FLUTTER_XCODE_ARCHS="${{ matrix.job.lipo-arch }}" FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO flutter build macos --release
 
       - name: 去掉被控端服务程序并做本地签名
         shell: bash
@@ -216,4 +228,52 @@ jobs:
         with:
           name: rustdesk-controller-${{ matrix.job.arch }}
           path: rustdesk-controller-${{ env.VERSION }}-${{ matrix.job.arch }}.zip
+          if-no-files-found: error
+
+  universal:
+    name: 合并通用包
+    runs-on: macos-26-intel
+    needs: [build]
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: 取回两个单独包
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rustdesk-controller-*
+          path: packages
+          merge-multiple: true
+
+      - name: 合并
+        shell: bash
+        run: |
+          for arch in x86_64 aarch64; do
+            ditto -x -k "packages/rustdesk-controller-${VERSION}-$arch.zip" "packages/$arch"
+          done
+          .github/controller/build_universal.sh packages/x86_64/RustDesk.app packages/aarch64/RustDesk.app dist
+
+      - name: 验证通用包
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          ditto -x -k "dist/RustDesk-client-${VERSION}-universal.zip" check
+          codesign --verify --deep --strict check/RustDesk-client.app
+          bin="check/RustDesk-client.app/Contents/MacOS/RustDesk-client"
+          version="$("$bin" --version)"
+          echo "版本: $version"
+          test "$version" = "$VERSION"
+          # 仅控制模式下，--deploy 会固定返回这一句；普通版返回的是需要安装和管理员权限。
+          mode="$("$bin" --deploy)"
+          echo "模式: $mode"
+          grep -qF "Cannot deploy Outgoing-only clients." <<<"$mode"
+
+      - name: 上传
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: dist/RustDesk-client-${{ env.VERSION }}-universal.zip
+          # 成品已经是 zip，不再让 GitHub 多套一层。
+          archive: false
           if-no-files-found: error
