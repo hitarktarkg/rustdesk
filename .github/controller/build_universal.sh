@@ -9,7 +9,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 intel="${1%/}"; arm="${2%/}"; mkdir -p "$3"; out="$(cd "$3" && pwd)"
 app="$out/RustDesk-client.app"
 # 不覆盖已有成品，避免误删
-[ ! -e "$app" ] || { echo "已存在: $app，请先移走"; exit 1; }
+[ ! -e "$app" ] || { echo "已存在: ${app}，请先移走"; exit 1; }
 
 plist() { /usr/libexec/PlistBuddy -c "$2" "$1"; }
 cdhash() { codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'; }
@@ -54,5 +54,5 @@ codesign --verify --deep --strict "$app"
 lipo "$app/Contents/MacOS/RustDesk-client" -verify_arch x86_64 arm64
 
 ditto -c -k --keepParent "$app" "$out/RustDesk-client-$v_arm-universal.zip"
-echo "完成: 版本 $v_arm，Intel 最低 macOS $min_intel，ARM 最低 macOS $min_arm"
+echo "完成: 版本 ${v_arm}，Intel 最低 macOS ${min_intel}，ARM 最低 macOS $min_arm"
 du -sh "$app" "$out/RustDesk-client-$v_arm-universal.zip"
