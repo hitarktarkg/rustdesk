@@ -2515,7 +2515,16 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+// 本分支只做控制端：固定为仅控制模式，不向服务器注册，也不监听被控连接。
+fn force_outgoing_only() {
+    config::HARD_SETTINGS
+        .write()
+        .unwrap()
+        .insert("conn-type".to_owned(), "outgoing".to_owned());
+}
+
 pub fn load_custom_client() {
+    force_outgoing_only();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
@@ -3110,6 +3119,13 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn controller_only_is_forced_on_load() {
+        load_custom_client();
+        assert!(config::is_outgoing_only());
+        assert!(!config::is_incoming_only());
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
