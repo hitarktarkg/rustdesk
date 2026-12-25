@@ -12,7 +12,7 @@ on:
   # 工作流不在默认分支时，手动触发按钮不会出现，所以推送本分支即触发。
   push:
     branches:
-      - controller-only
+      - controller-only-arm64
   workflow_dispatch:
 
 permissions:
@@ -42,12 +42,6 @@ jobs:
       fail-fast: false
       matrix:
         job:
-          - {
-              target: x86_64-apple-darwin,
-              os: macos-26-intel,
-              arch: x86_64,
-              lipo-arch: x86_64,
-            }
           - {
               target: aarch64-apple-darwin,
               os: macos-15,
