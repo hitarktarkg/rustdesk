@@ -1,0 +1,151 @@
+# Throwaway: issue #17834 Android e2e (taps the canvas takes around the touch-mode virtual mouse).
+# Lives only on branch e2e/i17834-virtual-mouse.
+name: i17834-virtual-mouse
+on:
+  push:
+    branches: [e2e/i17834-virtual-mouse]
+    paths: [.github/workflows/e2e.yml, e2e/**]
+permissions:
+  contents: read
+  actions: read
+env:
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  NDK_VERSION: "r28c"
+  # master, the fix's base
+  BASE_SHA: c73b624d422036047cab7e3b6b0b67e624806423
+  # Full Flutter CI of master at BASE_SHA: librustdesk.so and the bridge files come from it. The fix
+  # changes no Rust code, so before.apk and after.apk use the same library.
+  LIB_RUN: "51619566142"
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          # Gradle runs `cargo metadata` to find rustls-platform-verifier's maven repo.
+          submodules: recursive
+      - name: Fetch the 1.5.5 release APK and .deb
+        run: |
+          mkdir -p apk rel
+          gh release download 1.5.5 --repo "$R" --dir rel -p rustdesk-1.5.5-x86_64-signed.apk -p rustdesk-1.5.5-x86_64.deb
+          echo "45d7a83502ef6db51bb59f3e513b4ed074b88ec9fd6750a3b24c294d2fe8673b  rel/rustdesk-1.5.5-x86_64-signed.apk" | sha256sum -c
+          echo "351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f  rel/rustdesk-1.5.5-x86_64.deb" | sha256sum -c
+          mv rel/rustdesk-1.5.5-x86_64-signed.apk apk/v155.apk
+          mv rel/rustdesk-1.5.5-x86_64.deb apk/
+      - name: Fetch the library and the bridge files
+        run: |
+          fetch() { # artifact dir
+            local id
+            id=$(gh api "repos/$R/actions/runs/$LIB_RUN/artifacts?name=$1" -q '.artifacts[0].id // empty')
+            [ -n "$id" ] || { echo "no artifact $1"; exit 1; }
+            gh api "repos/$R/actions/artifacts/$id/zip" > "$RUNNER_TEMP/a.zip"
+            mkdir -p "$2" && unzip -o -q "$RUNNER_TEMP/a.zip" -d "$2"
+          }
+          fetch bridge-artifact .
+          fetch librustdesk.so.x86_64-linux-android lib
+          ls -l lib flutter/lib/generated_bridge.dart
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.75"
+      - name: Install Java 17
+        run: sudo apt-get update && sudo apt-get install -y openjdk-17-jdk-headless
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+      - name: Build the APKs (after = the fix, before = master)
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          mkdir -p ./flutter/android/app/src/main/jniLibs/x86_64
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/x86_64/
+          cp $(find lib -name '*.so' | head -1) ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
+          F=flutter/lib/mobile/widgets/floating_mouse.dart
+          git log --oneline -3
+          git fetch --no-tags --depth=1 https://github.com/$R "$BASE_SHA"
+          # The only source difference between the two APKs.
+          git diff --stat "$BASE_SHA" HEAD -- flutter/lib src libs
+          build() { # name
+            (cd flutter && flutter build apk --release --target-platform android-x64 --split-per-abi)
+            mv flutter/build/app/outputs/flutter-apk/app-x86_64-release.apk "apk/$1.apk"
+          }
+          build after
+          git show "$BASE_SHA:$F" > "$F"
+          git diff --stat
+          build before
+          ls -l apk
+          sha256sum apk/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: apk
+          path: apk
+          retention-days: 3
+
+  test:
+    needs: apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 35, 36]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      API: ${{ matrix.api }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: apk
+          path: apk
+      - name: Tools
+        run: |
+          ls -l apk
+          sudo apt-get update && sudo apt-get install -y python3-pil
+      - name: Start the Linux peer
+        run: bash e2e/server/start.sh
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 6000M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          script: bash e2e/android.sh
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: out-api${{ matrix.api }}
+          path: ${{ runner.temp }}/out
+          retention-days: 5
