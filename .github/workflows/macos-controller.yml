@@ -5,7 +5,8 @@ name: 仅控制端 macOS 编译
 # 2. 不带 screencapturekit（录系统声音，只有被控端用）；
 # 3. 去掉 service（被控端后台服务程序），再做本地签名；
 # 4. 打包前运行编译出的程序，确认处于仅控制模式；
-# 5. 不装 Homebrew 的 llvm（官方在 1.5.5 之后也已去掉，提交 f73f58cc）。
+# 5. 不装 Homebrew 的 llvm（官方在 1.5.5 之后也已去掉，提交 f73f58cc）；
+# 6. arm64 用 macos-15：macos-26 的 arm64 机器排队紧张，等 15 分钟分不到就会被取消。
 
 on:
   # 工作流不在默认分支时，手动触发按钮不会出现，所以推送本分支即触发。
@@ -49,7 +50,7 @@ jobs:
             }
           - {
               target: aarch64-apple-darwin,
-              os: macos-26,
+              os: macos-15,
               arch: aarch64,
               lipo-arch: arm64,
             }
